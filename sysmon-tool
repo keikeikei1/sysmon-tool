@@ -1,0 +1,464 @@
+#!/usr/bin/env python3
+"""占用 — CPU/内存/显存占用查看 + 进程结束 + 安全清理"""
+import os, sys, signal, shutil, subprocess, threading, time
+import gi
+gi.require_version("Gtk", "4.0")
+from gi.repository import Gtk, GLib, Gio
+
+HOME = os.path.expanduser("~")
+PROTECTED = {"gnome-shell", "systemd", "dbus-daemon", "gnome-session-binary",
+             "pipewire", "wireplumber", "fcitx5", "Xwayland", "gdm", "sshd"}
+
+def fmt_size(n):
+    for u in ("B", "KB", "MB", "GB"):
+        if n < 1024 or u == "GB":
+            return f"{n:.0f}{u}" if u in ("B", "KB") else f"{n:.1f}{u}"
+        n /= 1024
+
+def read_cpu_total():
+    with open("/proc/stat") as f:
+        p = f.readline().split()[1:]
+    vals = [int(x) for x in p]
+    return sum(vals), vals[3] + vals[4]
+
+def read_mem():
+    info = {}
+    with open("/proc/meminfo") as f:
+        for line in f:
+            k, v = line.split(":", 1)
+            info[k] = int(v.split()[0]) * 1024
+    total = info["MemTotal"]
+    used = total - info["MemAvailable"]
+    return used, total
+
+_gpu_cache = [0, None]
+def gpu_info():
+    if time.time() - _gpu_cache[0] < 3:
+        return _gpu_cache[1]
+    result = _gpu_info_real()
+    _gpu_cache[0] = time.time(); _gpu_cache[1] = result
+    return result
+
+def _gpu_info_real():
+    try:
+        out = subprocess.run(
+            ["nvidia-smi", "--query-gpu=memory.used,memory.total,utilization.gpu,temperature.gpu",
+             "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, timeout=5).stdout.strip()
+        used, total, util, temp = [float(x) for x in out.split(",")]
+        apps = subprocess.run(
+            ["nvidia-smi", "--query-compute-apps=pid,used_memory",
+             "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, timeout=5).stdout
+        per_pid = {}
+        for line in apps.strip().splitlines():
+            if "," in line:
+                pid, mem = line.split(",")
+                per_pid[int(pid)] = per_pid.get(int(pid), 0) + float(mem)
+        return used, total, util, temp, per_pid
+    except Exception:
+        return None
+
+FRIENDLY = {
+    "comfy-desktop": "生图 ComfyUI", "ai.opencode.desktop": "OpenCode",
+    "google-chrome": "Chrome", "chrome": "Chrome", "org.gnome.Nautilus": "文件",
+    "org.gnome.Software": "软件商店", "wechat": "微信", "flclash": "FlClash",
+    "yesplaymusic": "YesPlayMusic", "bitwarden": "Bitwarden",
+    "org.gnome.Ptyxis": "终端", "sysmon-tool": "占用", "translate-tool": "截图翻译",
+    "llama-server": "本地模型", "gnome-shell": "桌面", "fcitx5": "输入法",
+}
+
+def app_scope(pid):
+    """从 cgroup 提取应用 scope，把同一软件的进程关联在一起"""
+    try:
+        with open(f"/proc/{pid}/cgroup") as f:
+            cg = f.read().strip()
+    except Exception:
+        return None
+    last = cg.rsplit("/", 1)[-1]
+    if not last.startswith("app-") or not last.endswith(".scope"):
+        return None
+    body = last[4:-6]  # 去 app- 和 .scope
+    body = body.replace("\\x2d", "-")
+    if body.startswith("gnome-"):
+        body = body[6:]
+    if body.startswith("flatpak-"):
+        body = body[8:]
+    # 去掉末尾 -<pid>
+    head, sep, tail = body.rpartition("-")
+    if sep and tail.isdigit():
+        body = head
+    return body
+
+def proc_name(pid, comm):
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            parts = [p.decode(errors="ignore") for p in f.read().split(b"\0") if p]
+        if parts:
+            base = os.path.basename(parts[0])
+            # python/node 等解释器显示脚本名更易懂
+            if base.startswith(("python", "node")) and len(parts) > 1:
+                for p in parts[1:]:
+                    if p.endswith((".py", ".js")):
+                        return os.path.basename(p)
+            return base
+    except Exception:
+        pass
+    return comm
+
+class App(Gtk.Application):
+    def __init__(self):
+        super().__init__(application_id="local.sysmon.tool")
+        self.sort_key = "mem"
+        self.prev_cpu = {}
+        self.prev_total = None
+        self.prev_time = None
+        self.clean_items = []  # (check, name, paths, size_label)
+
+    def do_activate(self):
+        win = Gtk.ApplicationWindow(application=self, title="占用")
+        win.set_default_size(760, 820)
+        self.win = win
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        root.set_margin_top(14); root.set_margin_bottom(14)
+        root.set_margin_start(16); root.set_margin_end(16)
+        win.set_child(root)
+
+        # 总览
+        self.bars = {}
+        for key, label in (("cpu", "CPU"), ("mem", "内存"), ("vram", "显存"), ("disk", "硬盘")):
+            row = Gtk.Box(spacing=10)
+            lab = Gtk.Label(label=label); lab.set_size_request(44, -1)
+            lab.set_xalign(0)
+            bar = Gtk.ProgressBar(); bar.set_hexpand(True); bar.set_valign(Gtk.Align.CENTER)
+            val = Gtk.Label(label="—"); val.set_size_request(230, -1); val.set_xalign(1)
+            row.append(lab); row.append(bar); row.append(val)
+            root.append(row)
+            self.bars[key] = (bar, val)
+
+        # 释放显存
+        rrow = Gtk.Box(spacing=8)
+        hint = Gtk.Label(label="显存不够时，一键结束占显存最多的软件：")
+        rrow.append(hint)
+        rel = Gtk.Button(label="释放显存")
+        rel.connect("clicked", self.on_release_vram)
+        rrow.append(rel)
+        root.append(rrow)
+        self.last_groups = []
+
+        # 排序按钮
+        srow = Gtk.Box(spacing=8)
+        srow.append(Gtk.Label(label="进程排行（从大到小）："))
+        self.sort_btns = {}
+        first = None
+        for key, label in (("cpu", "按 CPU"), ("mem", "按内存"), ("vram", "按显存")):
+            b = Gtk.ToggleButton(label=label)
+            if first is None:
+                first = b
+            else:
+                b.set_group(first)
+            b.connect("toggled", self.on_sort, key)
+            srow.append(b)
+            self.sort_btns[key] = b
+        self.sort_btns["mem"].set_active(True)
+        self.search = Gtk.SearchEntry()
+        self.search.set_placeholder_text("搜进程")
+        self.search.connect("search-changed", lambda *_: self.refresh())
+        srow.append(self.search)
+        root.append(srow)
+
+        # 进程列表
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_vexpand(True)
+        self.listbox = Gtk.ListBox()
+        self.listbox.set_selection_mode(Gtk.SelectionMode.NONE)
+        scroll.set_child(self.listbox)
+        root.append(scroll)
+
+        root.append(Gtk.Separator())
+
+        # 清理区
+        crow = Gtk.Box(spacing=8)
+        title = Gtk.Label(label="清理（只清安全项）")
+        title.add_css_class("heading")
+        crow.append(title)
+        spacer = Gtk.Box(); spacer.set_hexpand(True); crow.append(spacer)
+        refresh = Gtk.Button(label="重新计算大小")
+        refresh.connect("clicked", lambda *_: self.calc_sizes())
+        crow.append(refresh)
+        root.append(crow)
+
+        items = [
+            ("回收站", [f"{HOME}/.local/share/Trash/files", f"{HOME}/.local/share/Trash/info"]),
+            ("Chrome 缓存", [f"{HOME}/.cache/google-chrome"]),
+            ("缩略图缓存", [f"{HOME}/.cache/thumbnails"]),
+            ("pip / uv 缓存", [f"{HOME}/.cache/pip", f"{HOME}/.cache/uv"]),
+            ("系统日志（保留最近 7 天）", ["__journal__"]),
+        ]
+        for name, paths in items:
+            row = Gtk.Box(spacing=10)
+            check = Gtk.CheckButton(label=name)
+            check.set_active(True)
+            size_lab = Gtk.Label(label="计算中…"); size_lab.set_xalign(1)
+            sp = Gtk.Box(); sp.set_hexpand(True)
+            row.append(check); row.append(sp); row.append(size_lab)
+            root.append(row)
+            self.clean_items.append((check, name, paths, size_lab))
+
+        brow = Gtk.Box(spacing=8)
+        self.status = Gtk.Label(label="")
+        brow.append(self.status)
+        sp = Gtk.Box(); sp.set_hexpand(True); brow.append(sp)
+        clean_btn = Gtk.Button(label="清理勾选项")
+        clean_btn.add_css_class("destructive-action")
+        clean_btn.connect("clicked", self.on_clean)
+        brow.append(clean_btn)
+        root.append(brow)
+
+        win.present()
+        self.refresh()
+        GLib.timeout_add(1500, self.refresh)
+        self.calc_sizes()
+
+    def on_sort(self, btn, key):
+        if btn.get_active():
+            self.sort_key = key
+            self.refresh()
+
+    # ---------- 数据 ----------
+    def collect(self):
+        now = time.time()
+        total, idle = read_cpu_total()
+        cpu_pct = 0.0
+        if self.prev_total:
+            dt, di = total - self.prev_total[0], idle - self.prev_total[1]
+            if dt > 0:
+                cpu_pct = 100.0 * (dt - di) / dt
+        self.prev_total = (total, idle)
+        mem_used, mem_total = read_mem()
+        gpu = gpu_info()
+        per_pid_vram = gpu[4] if gpu else {}
+        ncpu = os.cpu_count() or 1
+        procs = []
+        cur_cpu = {}
+        for pid_s in os.listdir("/proc"):
+            if not pid_s.isdigit():
+                continue
+            pid = int(pid_s)
+            try:
+                with open(f"/proc/{pid}/stat") as f:
+                    stat = f.read()
+                comm = stat[stat.index("(") + 1:stat.rindex(")")]
+                rest = stat[stat.rindex(")") + 2:].split()
+                utime, stime = int(rest[11]), int(rest[12])
+                rss = int(rest[21]) * 4096
+            except Exception:
+                continue
+            ticks = utime + stime
+            cur_cpu[pid] = ticks
+            cpu = 0.0
+            if pid in self.prev_cpu and self.prev_time:
+                cpu = 100.0 * (ticks - self.prev_cpu[pid]) / 100.0 / (now - self.prev_time) / ncpu
+            if rss < 20 * 1024 * 1024 and cpu < 0.5 and pid not in per_pid_vram:
+                continue
+            scope = app_scope(pid)
+            procs.append({
+                "pid": pid, "name": proc_name(pid, comm), "comm": comm, "scope": scope,
+                "cpu": max(cpu, 0.0), "mem": rss,
+                "vram": per_pid_vram.get(pid, 0.0) * 1024 * 1024,
+            })
+        self.prev_cpu = cur_cpu
+        self.prev_time = now
+        return cpu_pct, mem_used, mem_total, gpu, procs
+
+    def refresh(self):
+        threading.Thread(target=self._refresh_bg, daemon=True).start()
+        return True
+
+    def _refresh_bg(self):
+        try:
+            data = self.collect()
+        except Exception:
+            return
+        GLib.idle_add(self._apply, data)
+
+    def _apply(self, data):
+        cpu_pct, mem_used, mem_total, gpu, procs = data
+        bar, val = self.bars["cpu"]
+        bar.set_fraction(min(cpu_pct / 100, 1))
+        val.set_text(f"{cpu_pct:.0f}%")
+        bar, val = self.bars["mem"]
+        bar.set_fraction(mem_used / mem_total)
+        val.set_text(f"{mem_used/mem_total*100:.0f}%  {fmt_size(mem_used)} / {fmt_size(mem_total)}")
+        bar, val = self.bars["vram"]
+        if gpu:
+            used, total, util, temp, _ = gpu
+            bar.set_fraction(used / total)
+            val.set_text(f"{used/total*100:.0f}%  {used:.0f} / {total:.0f} MiB · GPU {util:.0f}% · {temp:.0f}°C")
+        else:
+            bar.set_fraction(0); val.set_text("无 NVIDIA 显卡数据")
+
+        try:
+            du = shutil.disk_usage(HOME)
+            bar, val = self.bars["disk"]
+            bar.set_fraction(du.used / du.total)
+            val.set_text(f"{du.used/du.total*100:.0f}%  已用 {fmt_size(du.used)} / {fmt_size(du.total)}")
+        except Exception:
+            pass
+        # 同名进程合并（如 Chrome 一堆子进程）
+        grouped = {}
+        for p in procs:
+            key = p.get("scope") or p["name"]
+            disp = FRIENDLY.get(key, key) if p.get("scope") else p["name"]
+            g = grouped.setdefault(key, {"name": disp, "comm": p["comm"],
+                "cpu": 0.0, "mem": 0, "vram": 0.0, "pids": []})
+            g["cpu"] += p["cpu"]; g["mem"] += p["mem"]; g["vram"] += p["vram"]
+            g["pids"].append(p["pid"])
+        procs = list(grouped.values())
+        q = self.search.get_text().strip().lower()
+        if q:
+            procs = [p for p in procs if q in p["name"].lower()]
+        procs.sort(key=lambda p: p[self.sort_key], reverse=True)
+        self.last_groups = procs
+        while True:
+            row = self.listbox.get_row_at_index(0)
+            if row is None:
+                break
+            self.listbox.remove(row)
+        for p in procs[:30]:
+            row = Gtk.Box(spacing=10)
+            row.set_margin_top(3); row.set_margin_bottom(3)
+            row.set_margin_start(8); row.set_margin_end(8)
+            name = Gtk.Label(label=f"{p['name']}" + (f"  ×{len(p['pids'])}" if len(p['pids']) > 1 else f"  ({p['pids'][0]})"))
+            name.set_xalign(0); name.set_hexpand(True)
+            name.set_ellipsize(3)
+            stats = Gtk.Label(label=f"CPU {p['cpu']:.1f}%   内存 {fmt_size(p['mem'])}   显存 {fmt_size(p['vram']) if p['vram'] else '—'}")
+            btn = Gtk.Button(label="结束")
+            if p["comm"] in PROTECTED:
+                btn.set_sensitive(False)
+                btn.set_tooltip_text("系统关键进程，不能结束")
+            else:
+                btn.connect("clicked", self.on_kill, p)
+            row.append(name); row.append(stats); row.append(btn)
+            self.listbox.append(row)
+        return False
+
+    def on_release_vram(self, _btn):
+        cand = [g for g in self.last_groups if g["vram"] > 100 * 1024 * 1024
+                and g["comm"] not in PROTECTED and g["name"] not in ("桌面", "输入法")]
+        if not cand:
+            self.status.set_text("没有占显存的大户，不用释放")
+            return
+        top = max(cand, key=lambda g: g["vram"])
+        self.on_kill(_btn, top)
+
+    def on_kill(self, _btn, p):
+        warn = ""
+        if p["comm"] in PROTECTED or p["name"] in PROTECTED:
+            warn = "\n\n⚠ 这是系统关键进程，结束它可能导致桌面崩溃或注销！"
+        dlg = Gtk.AlertDialog()
+        dlg.set_message(f"结束进程 {p['name']}" + (f"（共 {len(p['pids'])} 个）" if len(p['pids']) > 1 else f"（{p['pids'][0]}）") + "？")
+        dlg.set_detail(f"未保存的数据可能丢失。{warn}")
+        dlg.set_buttons(["取消", "结束"])
+        dlg.set_cancel_button(0)
+        dlg.set_default_button(0)
+        dlg.choose(self.win, None, self._kill_done, p)
+
+    def _kill_done(self, dlg, result, p):
+        try:
+            if dlg.choose_finish(result) != 1:
+                return
+        except Exception:
+            return
+        killed = denied = 0
+        for pid in p["pids"]:
+            try:
+                os.kill(pid, signal.SIGTERM); killed += 1
+            except PermissionError:
+                denied += 1
+            except ProcessLookupError:
+                pass
+        if killed:
+            self.status.set_text(f"已结束 {p['name']}（{killed} 个）")
+        elif denied:
+            self.status.set_text(f"没权限结束 {p['name']}（系统进程）")
+        else:
+            self.status.set_text("进程已不存在")
+        GLib.timeout_add(600, self.refresh)
+
+    # ---------- 清理 ----------
+    def calc_sizes(self):
+        for _check, _name, _paths, lab in self.clean_items:
+            lab.set_text("计算中…")
+        threading.Thread(target=self._calc_bg, daemon=True).start()
+
+    def _dir_size(self, path):
+        total = 0
+        for root, _dirs, files in os.walk(path):
+            for fn in files:
+                try:
+                    total += os.path.getsize(os.path.join(root, fn))
+                except OSError:
+                    pass
+        return total
+
+    def _calc_bg(self):
+        for check, name, paths, lab in self.clean_items:
+            if paths == ["__journal__"]:
+                try:
+                    out = subprocess.run(["journalctl", "--disk-usage"],
+                                         capture_output=True, text=True, timeout=10).stdout
+                    size = out.strip().split("take up ")[-1].rstrip(".")
+                    text = f"共 {size}"
+                except Exception:
+                    text = "—"
+            else:
+                text = fmt_size(sum(self._dir_size(p) for p in paths if os.path.exists(p)))
+            GLib.idle_add(lab.set_text, text)
+
+    def on_clean(self, _btn):
+        chosen = [(name, paths) for check, name, paths, _lab in self.clean_items if check.get_active()]
+        if not chosen:
+            self.status.set_text("没勾选任何项")
+            return
+        dlg = Gtk.AlertDialog()
+        dlg.set_message("清理这些项？")
+        dlg.set_detail("、".join(n for n, _ in chosen) + "\n只删缓存/回收站/旧日志，不碰你的文件。")
+        dlg.set_buttons(["取消", "清理"])
+        dlg.set_cancel_button(0)
+        dlg.choose(self.win, None, self._clean_done, chosen)
+
+    def _clean_done(self, dlg, result, chosen):
+        try:
+            if dlg.choose_finish(result) != 1:
+                return
+        except Exception:
+            return
+        self.status.set_text("清理中…")
+        threading.Thread(target=self._clean_bg, args=(chosen,), daemon=True).start()
+
+    def _clean_bg(self, chosen):
+        freed = 0
+        for _name, paths in chosen:
+            for path in paths:
+                if path == "__journal__":
+                    subprocess.run(["pkexec", "journalctl", "--vacuum-time=7d"],
+                                   capture_output=True, timeout=120)
+                    continue
+                if not os.path.isdir(path):
+                    continue
+                freed += self._dir_size(path)
+                for entry in os.listdir(path):
+                    full = os.path.join(path, entry)
+                    try:
+                        if os.path.isdir(full) and not os.path.islink(full):
+                            shutil.rmtree(full, ignore_errors=True)
+                        else:
+                            os.remove(full)
+                    except OSError:
+                        pass
+        GLib.idle_add(self.status.set_text, f"清理完成，释放约 {fmt_size(freed)}（日志另计）")
+        GLib.idle_add(self.calc_sizes)
+
+if __name__ == "__main__":
+    sys.exit(App().run(sys.argv))
