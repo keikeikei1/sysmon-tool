@@ -114,6 +114,8 @@ class App(Gtk.Application):
         self.prev_total = None
         self.prev_time = None
         self.clean_items = []  # (check, name, paths, size_label)
+        self.name_cache = {}  # (pid,starttime)->(scope,name)
+        self.rows = []  # 复用的列表行控件
 
     def do_activate(self):
         win = Gtk.ApplicationWindow(application=self, title="占用")
@@ -217,7 +219,7 @@ class App(Gtk.Application):
 
         win.present()
         self.refresh()
-        GLib.timeout_add(1500, self.refresh)
+        GLib.timeout_add(2500, self.refresh)
         self.calc_sizes()
 
     def on_sort(self, btn, key):
@@ -261,17 +263,26 @@ class App(Gtk.Application):
                 cpu = 100.0 * (ticks - self.prev_cpu[pid]) / 100.0 / (now - self.prev_time) / ncpu
             if rss < 20 * 1024 * 1024 and cpu < 0.5 and pid not in per_pid_vram:
                 continue
-            scope = app_scope(pid)
+            key = (pid, rest[19])
+            cached = self.name_cache.get(key)
+            if cached is None:
+                cached = (app_scope(pid), proc_name(pid, comm))
+                self.name_cache[key] = cached
+            scope, pname = cached
             procs.append({
-                "pid": pid, "name": proc_name(pid, comm), "comm": comm, "scope": scope,
+                "pid": pid, "name": pname, "comm": comm, "scope": scope,
                 "cpu": max(cpu, 0.0), "mem": rss,
                 "vram": per_pid_vram.get(pid, 0.0) * 1024 * 1024,
             })
         self.prev_cpu = cur_cpu
         self.prev_time = now
+        if len(self.name_cache) > 2000:
+            self.name_cache = {k: v for k, v in self.name_cache.items() if k[0] in cur_cpu}
         return cpu_pct, mem_used, mem_total, gpu, procs
 
     def refresh(self):
+        if getattr(self, "win", None) is not None and not self.win.is_active():
+            return True  # 窗口不在前台时不刷新，省 CPU
         threading.Thread(target=self._refresh_bg, daemon=True).start()
         return True
 
@@ -320,27 +331,35 @@ class App(Gtk.Application):
             procs = [p for p in procs if q in p["name"].lower()]
         procs.sort(key=lambda p: p[self.sort_key], reverse=True)
         self.last_groups = procs
-        while True:
-            row = self.listbox.get_row_at_index(0)
-            if row is None:
-                break
-            self.listbox.remove(row)
-        for p in procs[:30]:
+        top = procs[:30]
+        while len(self.rows) < len(top):
             row = Gtk.Box(spacing=10)
             row.set_margin_top(3); row.set_margin_bottom(3)
             row.set_margin_start(8); row.set_margin_end(8)
-            name = Gtk.Label(label=f"{p['name']}" + (f"  ×{len(p['pids'])}" if len(p['pids']) > 1 else f"  ({p['pids'][0]})"))
-            name.set_xalign(0); name.set_hexpand(True)
+            name = Gtk.Label(); name.set_xalign(0); name.set_hexpand(True)
             name.set_ellipsize(3)
-            stats = Gtk.Label(label=f"CPU {p['cpu']:.1f}%   内存 {fmt_size(p['mem'])}   显存 {fmt_size(p['vram']) if p['vram'] else '—'}")
+            stats = Gtk.Label()
             btn = Gtk.Button(label="结束")
-            if p["comm"] in PROTECTED:
-                btn.set_sensitive(False)
-                btn.set_tooltip_text("系统关键进程，不能结束")
-            else:
-                btn.connect("clicked", self.on_kill, p)
+            btn.connect("clicked", lambda _b, r=row: self.on_kill(_b, r._proc))
             row.append(name); row.append(stats); row.append(btn)
+            row._name, row._stats, row._btn = name, stats, btn
             self.listbox.append(row)
+            self.rows.append(row)
+        for i, row in enumerate(self.rows):
+            if i >= len(top):
+                row.set_visible(False)
+                continue
+            p = top[i]
+            row._proc = p
+            row.set_visible(True)
+            row._name.set_text(f"{p['name']}" + (f"  ×{len(p['pids'])}" if len(p['pids']) > 1 else f"  ({p['pids'][0]})"))
+            row._stats.set_text(f"CPU {p['cpu']:.1f}%   内存 {fmt_size(p['mem'])}   显存 {fmt_size(p['vram']) if p['vram'] else '—'}")
+            if p["comm"] in PROTECTED:
+                row._btn.set_sensitive(False)
+                row._btn.set_tooltip_text("系统关键进程，不能结束")
+            else:
+                row._btn.set_sensitive(True)
+                row._btn.set_tooltip_text(None)
         return False
 
     def on_release_vram(self, _btn):
