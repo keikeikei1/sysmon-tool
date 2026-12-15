@@ -31,6 +31,18 @@ def read_mem():
     used = total - info["MemAvailable"]
     return used, total
 
+def cpu_temp():
+    try:
+        for h in sorted(os.listdir("/sys/class/hwmon")):
+            base = f"/sys/class/hwmon/{h}"
+            with open(f"{base}/name") as f:
+                if f.read().strip() in ("k10temp", "coretemp", "zenpower"):
+                    with open(f"{base}/temp1_input") as f:
+                        return int(f.read()) / 1000
+    except Exception:
+        pass
+    return None
+
 _gpu_cache = [0, None]
 def gpu_info():
     if time.time() - _gpu_cache[0] < 3:
@@ -297,7 +309,8 @@ class App(Gtk.Application):
         cpu_pct, mem_used, mem_total, gpu, procs = data
         bar, val = self.bars["cpu"]
         bar.set_fraction(min(cpu_pct / 100, 1))
-        val.set_text(f"{cpu_pct:.0f}%")
+        t = cpu_temp()
+        val.set_text(f"{cpu_pct:.0f}%" + (f" · {t:.0f}°C" if t else ""))
         bar, val = self.bars["mem"]
         bar.set_fraction(mem_used / mem_total)
         val.set_text(f"{mem_used/mem_total*100:.0f}%  {fmt_size(mem_used)} / {fmt_size(mem_total)}")
