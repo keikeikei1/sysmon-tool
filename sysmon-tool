@@ -219,7 +219,7 @@ class App(Gtk.Application):
 
         win.present()
         self.refresh()
-        GLib.timeout_add(2500, self.refresh)
+        GLib.timeout_add(1000, self.refresh)
         self.calc_sizes()
 
     def on_sort(self, btn, key):
@@ -281,8 +281,8 @@ class App(Gtk.Application):
         return cpu_pct, mem_used, mem_total, gpu, procs
 
     def refresh(self):
-        if getattr(self, "win", None) is not None and not self.win.is_active():
-            return True  # 窗口不在前台时不刷新，省 CPU
+        if getattr(self, "win", None) is not None and self.win.get_property("suspended"):
+            return True  # 窗口最小化/隐藏时不刷新，省 CPU
         threading.Thread(target=self._refresh_bg, daemon=True).start()
         return True
 
